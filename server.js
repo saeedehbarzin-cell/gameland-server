@@ -1,115 +1,155 @@
-'use strict';
-const express = require('express');
-const http = require('http');
-const crypto = require('crypto');
-const { WebSocketServer, WebSocket } = require('ws');
+"use strict";
+const http = require("http");
+const crypto = require("crypto");
+const { WebSocketServer, WebSocket } = require("ws");
 
-const app = express();
-// Allow the Game Land site hosted on a different domain to call this API.
-app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
-  next();
-});
-app.use(express.json({ limit: '32kb' }));
-const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
-const PORT = Number(process.env.PORT || 10000);
-const rooms = new Map();
+const PORT = process.env.PORT || 3000;
+const GAMES = ["tic", "connect", "rps", "chess", "crown", "checkers", "pong"];
+const rooms = new Map();   // code -> room
+const tickets = new Map(); // ticket -> صف حریف ناشناس
 
-// Accept the game IDs currently sent by the Game Land website.
-const supportedGames = new Set(['tic', 'connect', 'rps', 'chess', 'crown', 'checkers']);
-function makeCode() { return crypto.randomBytes(3).toString('hex').toUpperCase(); }
-function cleanName(v) { return String(v || 'بازیکن').trim().slice(0, 24) || 'بازیکن'; }
-function publicRoom(room) {
-  return {
-    code: room.code,
-    game: room.game,
-    players: [...room.players.values()].map((p, i) => ({ name: p.name, connected: p.connected, slot: i + 1 }))
-  };
+const id = () => crypto.randomBytes(16).toString("hex");
+function newCode() {
+  let c;
+  do c = crypto.randomBytes(3).toString("hex").toUpperCase(); while (rooms.has(c));
+  return c;
 }
-function send(ws, data) { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data)); }
-function broadcast(room, data, except) {
-  for (const p of room.players.values()) if (p.ws && p.ws !== except) send(p.ws, data);
+const cleanName = v => String(v || "").trim().slice(0, 20) || "بازیکن";
+const cleanGame = v => (GAMES.includes(v) ? v : "tic");
+function cleanTime(game, v) {
+  const n = Math.floor(Number(v));
+  return game === "chess" && n >= 1 && n <= 180 ? n : 0; // 0 یعنی بدون تایم
+}
+const publicPlayers = room =>
+  room.players.map(p => ({ name: p.name, slot: p.slot, connected: !!p.socket }));
+
+function createRoom(game, timeMinutes, anonymous) {
+  const room = { code: newCode(), game, timeMinutes, anonymous, players: [], touched: Date.now() };
+  rooms.set(room.code, room);
+  return room;
+}
+function addPlayer(room, name) {
+  const player = { name, slot: room.players.length + 1, token: id(), socket: null, pending: [] };
+  room.players.push(player);
+  return player;
+}
+const joinData = (room, p) => ({
+  code: room.code, roomCode: room.code, game: room.game, timeMinutes: room.timeMinutes,
+  playerToken: p.token, slot: p.slot, players: publicPlayers(room)
+});
+
+function send(player, msg) {
+  if (player.socket && player.socket.readyState === WebSocket.OPEN) player.socket.send(JSON.stringify(msg));
+  else if (msg.type === "move" && player.pending.length < 50) player.pending.push(msg);
 }
 
-app.get('/', (_req, res) => res.json({ service: 'Game Land Realtime', status: 'ok', websocket: '/ws' }));
-app.get('/health', (_req, res) => res.json({ service: 'Game Land Realtime', status: 'ok', rooms: rooms.size }));
+function reply(res, status, data) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type"
+  });
+  res.end(JSON.stringify(data));
+}
+function readBody(req) {
+  return new Promise(resolve => {
+    let raw = "";
+    req.on("data", c => { raw += c; if (raw.length > 10000) req.destroy(); });
+    req.on("end", () => { try { resolve(JSON.parse(raw) || {}); } catch { resolve({}); } });
+  });
+}
 
-app.post('/rooms', (req, res) => {
-  const game = String(req.body?.game || '').toLowerCase();
-  const name = cleanName(req.body?.playerName);
-  if (!supportedGames.has(game)) return res.status(400).json({ error: 'این بازی پشتیبانی نمی‌شود.' });
-  let code;
-  do { code = makeCode(); } while (rooms.has(code));
-  const token = crypto.randomBytes(24).toString('hex');
-  const room = { code, game, players: new Map(), createdAt: Date.now() };
-  room.players.set(token, { token, name, connected: false, ws: null });
-  rooms.set(code, room);
-  res.json({ code, roomCode: code, game, playerToken: token, players: publicRoom(room).players, room: publicRoom(room) });
-});
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, "http://x");
+  const route = req.method + " " + url.pathname;
+  if (req.method === "OPTIONS") return reply(res, 200, {});
+  if (route === "GET /" || route === "GET /health") return reply(res, 200, { ok: true });
 
-app.post('/rooms/join', (req, res) => {
-  const code = String(req.body?.roomCode || req.body?.code || '').trim().toUpperCase();
-  const room = rooms.get(code);
-  if (!room) return res.status(404).json({ error: 'اتاق پیدا نشد یا سرور پس از مدتی خاموش و روشن شده است.' });
-  if (room.players.size >= 2) return res.status(409).json({ error: 'ظرفیت اتاق تکمیل است.' });
-  const token = crypto.randomBytes(24).toString('hex');
-  room.players.set(token, { token, name: cleanName(req.body?.playerName), connected: false, ws: null });
-  broadcast(room, { type: 'player_joined', room: publicRoom(room) });
-  res.json({ code, roomCode: code, game: room.game, playerToken: token, players: publicRoom(room).players, room: publicRoom(room) });
-});
-
-wss.on('connection', (ws, req) => {
-  const u = new URL(req.url, 'http://localhost');
-  const code = (u.searchParams.get('roomCode') || '').toUpperCase();
-  const token = u.searchParams.get('token') || '';
-  const room = rooms.get(code);
-  const player = room?.players.get(token);
-  if (!room || !player) {
-    send(ws, { type: 'error', message: 'اتاق یا شناسه بازیکن معتبر نیست.' });
-    ws.close(1008);
-    return;
+  if (route === "POST /rooms") {
+    const b = await readBody(req), game = cleanGame(b.game);
+    const room = createRoom(game, cleanTime(game, b.timeMinutes), false);
+    return reply(res, 200, joinData(room, addPlayer(room, cleanName(b.playerName))));
   }
-  player.ws = ws;
-  player.connected = true;
-  ws.roomCode = code;
-  ws.token = token;
-  send(ws, { type: 'connected', room: publicRoom(room), yourToken: token });
-  broadcast(room, { type: 'player_connected', room: publicRoom(room) }, ws);
-  ws.on('message', raw => {
-    let msg;
-    try { msg = JSON.parse(raw.toString()); } catch { return; }
-    const currentRoom = rooms.get(ws.roomCode);
-    const currentPlayer = currentRoom?.players.get(ws.token);
-    if (!currentRoom || !currentPlayer) return;
-    if (msg.type === 'chat') {
-      const text = String(msg.text || '').trim().slice(0, 300);
-      if (text) broadcast(currentRoom, { type: 'chat', name: currentPlayer.name, text, at: Date.now() }, ws);
-    } else if (msg.type === 'move') {
-      // Relay only; each game's rules and legal-move checks still need implementation.
-      broadcast(currentRoom, { type: 'move', from: currentPlayer.name, payload: msg.payload, at: Date.now() }, ws);
-    } else if (msg.type === 'ping') {
-      send(ws, { type: 'pong', at: Date.now() });
-    }
+  if (route === "POST /rooms/join") {
+    const b = await readBody(req);
+    const room = rooms.get(String(b.roomCode || "").trim().toUpperCase());
+    if (!room) return reply(res, 404, { message: "اتاقی با این کد پیدا نشد." });
+    if (room.players.length >= 2) return reply(res, 409, { message: "اتاق پر است." });
+    const p = addPlayer(room, cleanName(b.playerName));
+    room.players.forEach(o => o !== p && send(o, { type: "player_joined", room: { players: publicPlayers(room) } }));
+    return reply(res, 200, joinData(room, p));
+  }
+  if (route === "POST /matchmaking/join") {
+    const b = await readBody(req), game = cleanGame(b.game);
+    const me = { ticket: id(), name: cleanName(b.playerName), game, time: cleanTime(game, b.timeMinutes), seen: Date.now(), match: null };
+    const other = [...tickets.values()].find(t =>
+      !t.match && t.game === me.game && t.time === me.time && Date.now() - t.seen < 8000);
+    tickets.set(me.ticket, me);
+    if (!other) return reply(res, 200, { status: "waiting", ticket: me.ticket });
+    const room = createRoom(me.game, me.time, true);
+    const first = addPlayer(room, other.name), second = addPlayer(room, me.name);
+    other.match = joinData(room, first);
+    me.match = joinData(room, second);
+    return reply(res, 200, { status: "matched", ticket: me.ticket, match: me.match });
+  }
+  if (route === "GET /matchmaking/status") {
+    const t = tickets.get(url.searchParams.get("ticket"));
+    if (!t) return reply(res, 404, { error: "جستجو منقضی شده است. دوباره تلاش کن." });
+    t.seen = Date.now();
+    return reply(res, 200, t.match ? { status: "matched", match: t.match } : { status: "waiting" });
+  }
+  if (route === "DELETE /matchmaking/cancel") {
+    tickets.delete(url.searchParams.get("ticket"));
+    return reply(res, 200, { ok: true });
+  }
+  reply(res, 404, { error: "مسیر پیدا نشد." });
+});
+
+const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 16 * 1024 });
+wss.on("connection", (ws, req) => {
+  const q = new URL(req.url, "http://x").searchParams;
+  const room = rooms.get(q.get("roomCode"));
+  const player = room && room.players.find(p => p.token === q.get("token"));
+  if (!player) return ws.close(1008, "invalid room");
+  player.socket = ws;
+  ws.alive = true;
+  ws.on("pong", () => (ws.alive = true));
+  ws.on("error", () => {});
+  const others = () => room.players.filter(p => p !== player);
+
+  send(player, { type: "connected", room: { players: publicPlayers(room) } });
+  player.pending.splice(0).forEach(m => send(player, m));
+  others().forEach(o => send(o, { type: "player_connected", room: { players: publicPlayers(room) } }));
+
+  ws.on("message", raw => {
+    let m;
+    try { m = JSON.parse(raw); } catch { return; }
+    if (!m) return;
+    room.touched = Date.now();
+    // from عمداً شماره‌ی جایگاه است تا دو بازیکن هم‌نام با هم اشتباه نشوند
+    if (m.type === "move") others().forEach(o => send(o, { type: "move", from: "slot:" + player.slot, payload: m.payload }));
+    else if (m.type === "chat" && !room.anonymous)
+      others().forEach(o => send(o, { type: "chat", name: player.name, text: String(m.text || "").slice(0, 240) }));
   });
-  ws.on('close', () => {
-    const r = rooms.get(ws.roomCode);
-    const p = r?.players.get(ws.token);
-    if (p) {
-      p.connected = false;
-      p.ws = null;
-      broadcast(r, { type: 'player_disconnected', room: publicRoom(r) });
-    }
+  ws.on("close", () => {
+    if (player.socket !== ws) return;
+    player.socket = null;
+    others().forEach(o => send(o, { type: "player_disconnected", room: { players: publicPlayers(room) } }));
   });
 });
 
-// Remove abandoned temporary rooms after six hours.
+// زنده نگه داشتن اتصال‌ها و پاک‌کردن اتاق‌ها و جستجوهای رهاشده
 setInterval(() => {
-  const cutoff = Date.now() - 6 * 60 * 60 * 1000;
-  for (const [code, room] of rooms) if (room.createdAt < cutoff) rooms.delete(code);
-}, 30 * 60 * 1000).unref();
+  wss.clients.forEach(ws => {
+    if (!ws.alive) return ws.terminate();
+    ws.alive = false;
+    ws.ping();
+  });
+  const now = Date.now();
+  for (const [k, t] of tickets) if (now - t.seen > 60000) tickets.delete(k);
+  for (const [code, r] of rooms)
+    if (r.players.every(p => !p.socket) && now - r.touched > 30 * 60000) rooms.delete(code);
+}, 30000);
 
-server.listen(PORT, '0.0.0.0', () => console.log(`Game Land server listening on ${PORT}`));
+server.listen(PORT, () => console.log("Game Land server on port " + PORT));
