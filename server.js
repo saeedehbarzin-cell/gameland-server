@@ -119,8 +119,8 @@ wss.on("connection", (ws, req) => {
   if (!player) return ws.close(1008, "invalid room");
   if (player.socket) player.socket.terminate();
   player.socket = ws;
-  ws.alive = true;
-  ws.on("pong", () => (ws.alive = true));
+  ws.missed = 0;
+  ws.on("pong", () => (ws.missed = 0));
   ws.on("error", () => {});
   const others = () => room.players.filter(p => p !== player);
 
@@ -133,6 +133,7 @@ wss.on("connection", (ws, req) => {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     if (!m) return;
+    ws.missed = 0;
     if (m.type === "ping") return ws.send('{"type":"pong"}');
     if (m.id) {
       ws.send(JSON.stringify({ type: "ack", id: m.id }));
@@ -155,8 +156,7 @@ wss.on("connection", (ws, req) => {
 // زنده نگه داشتن اتصال‌ها و پاک‌کردن اتاق‌ها و جستجوهای رهاشده
 setInterval(() => {
   wss.clients.forEach(ws => {
-    if (!ws.alive) return ws.terminate();
-    ws.alive = false;
+    if (++ws.missed > 3) return ws.terminate(); // حدود ۳۰ ثانیه بی‌پاسخی
     ws.ping();
   });
   const now = Date.now();
