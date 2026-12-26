@@ -29,7 +29,7 @@ function createRoom(game, timeMinutes, anonymous) {
   return room;
 }
 function addPlayer(room, name) {
-  const player = { name, slot: room.players.length + 1, token: id(), socket: null, pending: [] };
+  const player = { name, slot: room.players.length + 1, token: id(), socket: null, log: [], count: 0, lastId: 0 };
   room.players.push(player);
   return player;
 }
@@ -39,8 +39,13 @@ const joinData = (room, p) => ({
 });
 
 function send(player, msg) {
+  // حرکت‌ها شماره می‌خورند و نگه داشته می‌شوند تا بعد از قطعی دوباره فرستاده شوند
+  if (msg.type === "move") {
+    msg = { ...msg, n: ++player.count };
+    player.log.push(msg);
+    if (player.log.length > 300) player.log.shift();
+  }
   if (player.socket && player.socket.readyState === WebSocket.OPEN) player.socket.send(JSON.stringify(msg));
-  else if (msg.type === "move" && player.pending.length < 50) player.pending.push(msg);
 }
 
 function reply(res, status, data) {
@@ -112,6 +117,7 @@ wss.on("connection", (ws, req) => {
   const room = rooms.get(q.get("roomCode"));
   const player = room && room.players.find(p => p.token === q.get("token"));
   if (!player) return ws.close(1008, "invalid room");
+  if (player.socket) player.socket.terminate();
   player.socket = ws;
   ws.alive = true;
   ws.on("pong", () => (ws.alive = true));
@@ -119,13 +125,20 @@ wss.on("connection", (ws, req) => {
   const others = () => room.players.filter(p => p !== player);
 
   send(player, { type: "connected", room: { players: publicPlayers(room) } });
-  player.pending.splice(0).forEach(m => send(player, m));
+  const after = Number(q.get("after")) || 0;
+  player.log.filter(m => m.n > after).forEach(m => ws.send(JSON.stringify(m)));
   others().forEach(o => send(o, { type: "player_connected", room: { players: publicPlayers(room) } }));
 
   ws.on("message", raw => {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     if (!m) return;
+    if (m.type === "ping") return ws.send('{"type":"pong"}');
+    if (m.id) {
+      ws.send(JSON.stringify({ type: "ack", id: m.id }));
+      if (m.id <= player.lastId) return; // تکراری
+      player.lastId = m.id;
+    }
     room.touched = Date.now();
     // from عمداً شماره‌ی جایگاه است تا دو بازیکن هم‌نام با هم اشتباه نشوند
     if (m.type === "move") others().forEach(o => send(o, { type: "move", from: "slot:" + player.slot, payload: m.payload }));
@@ -150,6 +163,6 @@ setInterval(() => {
   for (const [k, t] of tickets) if (now - t.seen > 60000) tickets.delete(k);
   for (const [code, r] of rooms)
     if (r.players.every(p => !p.socket) && now - r.touched > 30 * 60000) rooms.delete(code);
-}, 30000);
+}, 10000);
 
 server.listen(PORT, () => console.log("Game Land server on port " + PORT));
