@@ -8,6 +8,27 @@ const GAMES = ["tic", "connect", "rps", "chess", "crown", "checkers", "pong"];
 const rooms = new Map();   // code -> room
 const tickets = new Map(); // ticket -> صف حریف ناشناس
 
+// امتیازها در فایل ذخیره می‌شوند (روی پلن رایگان Render با هر Deploy پاک می‌شود)
+const fs = require("fs");
+let players = new Map();
+try { players = new Map(JSON.parse(fs.readFileSync("data.json", "utf8"))); } catch {}
+let dirty = false;
+setInterval(() => {
+  if (dirty) fs.writeFile("data.json", JSON.stringify([...players]), () => {});
+  dirty = false;
+}, 5000).unref();
+function world(myId) {
+  const all = [...players].sort((a, b) => b[1].xp - a[1].xp);
+  const groups = new Map();
+  for (const [, p] of all) if (p.group) {
+    const g = groups.get(p.group) || { name: p.group, members: 0, xp: 0 };
+    g.members++; g.xp += p.xp; groups.set(p.group, g);
+  }
+  return {
+    players: all.filter(([, p]) => p.xp > 0).slice(0, 50).map(([k, p]) => ({ name: p.name, xp: p.xp, group: p.group, me: k === myId })),
+    groups: [...groups.values()].sort((a, b) => b.xp - a.xp).slice(0, 30)
+  };
+}
 const id = () => crypto.randomBytes(16).toString("hex");
 function newCode() {
   let c;
@@ -71,6 +92,17 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") return reply(res, 200, {});
   if (route === "GET /" || route === "GET /health") return reply(res, 200, { ok: true });
 
+  if (route === "POST /players") {
+    const b = await readBody(req), key = String(b.id || "");
+    if (!/^[0-9a-f]{32}$/.test(key) || (!players.has(key) && players.size >= 5000)) return reply(res, 400, { error: "نامعتبر" });
+    players.set(key, {
+      name: cleanName(b.name),
+      xp: Math.min(1e7, Math.max(0, Math.floor(Number(b.xp)) || 0)),
+      group: String(b.group || "").trim().slice(0, 24)
+    });
+    dirty = true;
+    return reply(res, 200, world(key));
+  }
   if (route === "POST /rooms") {
     const b = await readBody(req), game = cleanGame(b.game);
     const room = createRoom(game, cleanTime(game, b.timeMinutes), false);
