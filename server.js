@@ -18,15 +18,18 @@ setInterval(() => {
   dirty = false;
 }, 5000).unref();
 function world(myId) {
-  const all = [...players].sort((a, b) => b[1].xp - a[1].xp);
   const groups = new Map();
-  for (const [, p] of all) if (p.group) {
-    const g = groups.get(p.group) || { name: p.group, members: 0, xp: 0 };
+  for (const [, p] of players) if (p.group) {
+    const g = groups.get(p.group) || { name: p.group, icon: p.icon, members: 0, xp: 0 };
     g.members++; g.xp += p.xp; groups.set(p.group, g);
   }
+  const all = [...players].sort((a, b) => b[1].xp - a[1].xp);
+  const view = ([k, p]) => ({ name: p.name, xp: p.xp, group: p.group, me: k === myId });
+  const mine = players.get(myId)?.group;
   return {
-    players: all.filter(([, p]) => p.xp > 0).slice(0, 50).map(([k, p]) => ({ name: p.name, xp: p.xp, group: p.group, me: k === myId })),
-    groups: [...groups.values()].sort((a, b) => b.xp - a.xp).slice(0, 30)
+    players: all.filter(([, p]) => p.xp > 0).slice(0, 50).map(view),
+    groups: [...groups.values()].sort((a, b) => b.xp - a.xp).slice(0, 50),
+    team: mine ? all.filter(([, p]) => p.group === mine).map(view) : []
   };
 }
 const id = () => crypto.randomBytes(16).toString("hex");
@@ -95,13 +98,18 @@ const server = http.createServer(async (req, res) => {
   if (route === "POST /players") {
     const b = await readBody(req), key = String(b.id || "");
     if (!/^[0-9a-f]{32}$/.test(key) || (!players.has(key) && players.size >= 5000)) return reply(res, 400, { error: "نامعتبر" });
+    let group = String(b.group || "").trim().slice(0, 24), full = false;
+    if (group && players.get(key)?.group !== group && [...players.values()].filter(p => p.group === group).length >= 50) {
+      group = ""; full = true;
+    }
     players.set(key, {
+      icon: String(b.icon || "🛡️").slice(0, 4),
       name: cleanName(b.name),
       xp: Math.min(1e7, Math.max(0, Math.floor(Number(b.xp)) || 0)),
-      group: String(b.group || "").trim().slice(0, 24)
+      group
     });
     dirty = true;
-    return reply(res, 200, world(key));
+    return reply(res, 200, { ...world(key), full });
   }
   if (route === "POST /rooms") {
     const b = await readBody(req), game = cleanGame(b.game);
