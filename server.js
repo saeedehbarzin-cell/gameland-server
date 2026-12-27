@@ -209,7 +209,12 @@ wss.on("connection", (ws, req) => {
     }
     room.touched = Date.now();
     // from عمداً شماره‌ی جایگاه است تا دو بازیکن هم‌نام با هم اشتباه نشوند
-    if (m.type === "move") others().forEach(o => send(o, { type: "move", from: "slot:" + player.slot, payload: m.payload }));
+    // داده‌ی لحظه‌ای بازی‌های زنده: نه شماره می‌خورد و نه ذخیره می‌شود
+    if (m.type === "live") others().forEach(o => {
+      if (o.socket && o.socket.readyState === WebSocket.OPEN && o.socket.bufferedAmount < 2000)
+        o.socket.send(JSON.stringify({ type: "live", from: "slot:" + player.slot, payload: m.payload }));
+    });
+    else if (m.type === "move") others().forEach(o => send(o, { type: "move", from: "slot:" + player.slot, payload: m.payload }));
     else if (m.type === "chat" && !room.anonymous)
       others().forEach(o => send(o, { type: "chat", name: player.name, text: String(m.text || "").slice(0, 240) }));
   });
