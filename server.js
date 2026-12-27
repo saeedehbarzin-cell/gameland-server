@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = process.env.PORT || 3000;
-const GAMES = ["tic", "connect", "rps", "chess", "crown", "checkers", "pong"];
+const GAMES = ["tic", "connect", "rps", "chess", "crown", "checkers", "pong", "famil"];
 const rooms = new Map();   // code -> room
 const tickets = new Map(); // ticket -> صف حریف ناشناس
 
