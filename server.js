@@ -32,6 +32,21 @@ function world(myId) {
     team: mine ? all.filter(([, p]) => p.group === mine).map(view) : []
   };
 }
+// دوستی: فقط با داشتن کد؛ وقتی هر دو طرف کد هم را داشته باشند دوست‌اند
+const codeOf = key => crypto.createHash("sha256").update(key).digest("hex").slice(0, 8).toUpperCase();
+function friendData(key) {
+  const me = players.get(key), mine = codeOf(key), now = Date.now();
+  const friends = [], requests = [], invites = [];
+  for (const [k, p] of players) {
+    if (k === key) continue;
+    const code = codeOf(k), added = me.friends.includes(code), addedMe = (p.friends || []).includes(mine);
+    const item = { code, name: p.name, xp: p.xp, online: now - (p.seen || 0) < 40000, mutual: added && addedMe };
+    if (added) friends.push(item); else if (addedMe) requests.push(item);
+    if (item.mutual && p.invite && p.invite.to === mine && now - p.invite.at < 120000)
+      invites.push({ code, name: p.name, room: p.invite.room });
+  }
+  return { myCode: mine, friends, requests, invites };
+}
 const id = () => crypto.randomBytes(16).toString("hex");
 function newCode() {
   let c;
@@ -95,6 +110,14 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") return reply(res, 200, {});
   if (route === "GET /" || route === "GET /health") return reply(res, 200, { ok: true });
 
+  if (route === "GET /search") {
+    const norm = v => String(v).replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d))
+      .replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/آ/g, "ا").replace(/[\s\u200c]/g, "").toLowerCase();
+    const q = norm(url.searchParams.get("q") || "");
+    const found = q.length < 2 ? [] : [...players].filter(([, p]) => norm(p.name).includes(q)).slice(0, 20)
+      .map(([k, p]) => ({ code: codeOf(k), name: p.name, xp: p.xp }));
+    return reply(res, 200, { found });
+  }
   if (route === "POST /players") {
     const b = await readBody(req), key = String(b.id || "");
     if (!/^[0-9a-f]{32}$/.test(key) || (!players.has(key) && players.size >= 5000)) return reply(res, 400, { error: "نامعتبر" });
@@ -102,14 +125,18 @@ const server = http.createServer(async (req, res) => {
     if (group && players.get(key)?.group !== group && [...players.values()].filter(p => p.group === group).length >= 50) {
       group = ""; full = true;
     }
+    const old = players.get(key), inv = b.invite;
     players.set(key, {
+      friends: Array.isArray(b.friends) ? b.friends.slice(0, 100).map(c => String(c).slice(0, 8)) : [],
+      seen: Date.now(),
+      invite: inv ? { to: String(inv.to).slice(0, 8), room: String(inv.room).slice(0, 6), at: Date.now() } : old?.invite,
       icon: String(b.icon || "🛡️").slice(0, 4),
       name: cleanName(b.name),
       xp: Math.min(1e7, Math.max(0, Math.floor(Number(b.xp)) || 0)),
       group
     });
     dirty = true;
-    return reply(res, 200, { ...world(key), full });
+    return reply(res, 200, { ...world(key), ...friendData(key), full });
   }
   if (route === "POST /rooms") {
     const b = await readBody(req), game = cleanGame(b.game);
