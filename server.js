@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = process.env.PORT || 3000;
-const GAMES = ["tic", "connect", "rps", "chess", "crown", "checkers", "pong", "famil"];
+const GAMES = ["tic", "connect", "rps", "chess", "crown", "checkers", "pong", "famil", "dots", "ships", "quiz", "snake"];
 const rooms = new Map();   // code -> room
 const tickets = new Map(); // ticket -> صف حریف ناشناس
 
@@ -47,6 +47,7 @@ function friendData(key) {
   }
   return { myCode: mine, friends, requests, invites };
 }
+const bosses = new Map(); // گروه -> هیولا
 const id = () => crypto.randomBytes(16).toString("hex");
 function newCode() {
   let c;
@@ -118,6 +119,20 @@ const server = http.createServer(async (req, res) => {
       .map(([k, p]) => ({ code: codeOf(k), name: p.name, xp: p.xp }));
     return reply(res, 200, { found });
   }
+  if (route === "POST /boss") {
+    const b = await readBody(req), me = players.get(String(b.id || ""));
+    if (!me || !me.group) return reply(res, 400, { error: "اول عضو یک گروه شو." });
+    const boss = bosses.get(me.group) || { level: 1, hp: 100, max: 100 };
+    bosses.set(me.group, boss);
+    let damage = 0, killed = false;
+    if (b.attack && Date.now() - (me.hitAt || 0) > 900) {
+      me.hitAt = Date.now();
+      damage = 3 + crypto.randomInt(8);
+      boss.hp -= damage;
+      if (boss.hp <= 0) { killed = true; boss.level++; boss.max = 100 * boss.level; boss.hp = boss.max; }
+    }
+    return reply(res, 200, { ...boss, damage, killed });
+  }
   if (route === "POST /players") {
     const b = await readBody(req), key = String(b.id || "");
     if (!/^[0-9a-f]{32}$/.test(key) || (!players.has(key) && players.size >= 5000)) return reply(res, 400, { error: "نامعتبر" });
@@ -127,6 +142,7 @@ const server = http.createServer(async (req, res) => {
     }
     const old = players.get(key), inv = b.invite;
     players.set(key, {
+      hitAt: old?.hitAt,
       friends: Array.isArray(b.friends) ? b.friends.slice(0, 100).map(c => String(c).slice(0, 8)) : [],
       seen: Date.now(),
       invite: inv ? { to: String(inv.to).slice(0, 8), room: String(inv.room).slice(0, 6), at: Date.now() } : old?.invite,
@@ -161,6 +177,11 @@ const server = http.createServer(async (req, res) => {
     if (!other) return reply(res, 200, { status: "waiting", ticket: me.ticket });
     const room = createRoom(me.game, me.time, true);
     const first = addPlayer(room, other.name), second = addPlayer(room, me.name);
+    // اگر یکی از دو نفر هیچ‌وقت وصل نشد (صفحه را بسته)، دیگری منتظر نماند
+    setTimeout(() => {
+      if (first.joined === second.joined) return;
+      send(first.joined ? first : second, { type: "move", from: "server", payload: JSON.stringify({ type: "leave" }) });
+    }, 12000);
     other.match = joinData(room, first);
     me.match = joinData(room, second);
     return reply(res, 200, { status: "matched", ticket: me.ticket, match: me.match });
@@ -186,6 +207,7 @@ wss.on("connection", (ws, req) => {
   if (!player) return ws.close(1008, "invalid room");
   if (player.socket) player.socket.terminate();
   player.socket = ws;
+  player.joined = true;
   ws.missed = 0;
   ws.on("pong", () => (ws.missed = 0));
   ws.on("error", () => {});
